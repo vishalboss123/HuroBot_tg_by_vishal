@@ -37,3 +37,21 @@ python management_bot.py
 Run this process separately from `python hurobot.py`. No existing source file
 or dependency file needs to be edited. Use a private deployment and restrict
 access to the bot token.
+
+
+## Welcome screen customization
+
+On `/start`, the bot attempts to fetch its own current Telegram profile photo
+and uses it as the welcome banner. If no profile photo is set or Telegram
+cannot return it, the bot sends the same welcome text and buttons without a
+photo.
+
+Optional environment variables:
+
+- `OWNER_URL`: public Telegram profile/group URL for the OWNER button. If
+  omitted, it uses a Telegram user link based on `OWNER_ID`.
+- `SUPPORT_URL`: support group URL. If omitted, the button explains that the
+  support URL has not been configured.
+
+The inline buttons use Telegram's `primary` (blue), `success` (green), and
+`danger` (red) button styles where supported by the user's Telegram client.
