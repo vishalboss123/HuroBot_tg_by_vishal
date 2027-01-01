@@ -203,12 +203,31 @@ def handle_callback(query):
         user = get_user(conn, user_id)
         if data == "login":
             if is_owner(user_id):
-                send(chat_id, "Owner access is active. This management bot does not create Telegram user-account sessions.")
+                send(
+                    chat_id,
+                    "🔐 SECURE ACCOUNT CONNECTION\n\n"
+                    "Owner access is active. To connect a Telegram user account, "
+                    "use the official Telegram app or a trusted local HuroBot "
+                    "installation on a device you control.\n\n"
+                    "⚠️ Never send your phone number, login code (OTP), or "
+                    "two-step verification password to this bot or another person.\n\n"
+                    "This management bot does not receive credentials or store "
+                    "Telegram user sessions. Use /status to check management access."
+                )
             elif user and user["state"] == "active":
-                send(chat_id, "✅ Your HuroBot management access is active.\n\nNote: this is management-bot access only; Telegram user-account login/session creation is not enabled.")
+                send(
+                    chat_id,
+                    "🔐 SECURE ACCOUNT CONNECTION\n\n"
+                    "Your HuroBot management access is active.\n\n"
+                    "To connect a Telegram account, use the official Telegram "
+                    "app or a trusted local HuroBot installation on a device "
+                    "you control. Do not send your phone number, OTP, or 2FA "
+                    "password in this bot chat.\n\n"
+                    "This bot does not create or store Telegram user sessions."
+                )
             else:
                 ok, error = register_user(conn, user_id)
-                send(chat_id, "✅ Management access activated." if ok else error)
+                send(chat_id, "✅ Management access activated. Tap 🚀 LOGIN again for secure connection instructions." if ok else error)
         elif data == "howto":
             send(
                 chat_id,
