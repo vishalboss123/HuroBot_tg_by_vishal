@@ -11,13 +11,14 @@ import os
 import sqlite3
 import time
 import urllib.error
-import urllib.parse
 import urllib.request
 from pathlib import Path
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "").strip()
 OWNER_ID_RAW = os.environ.get("OWNER_ID", "").strip()
 DB_PATH = Path(os.environ.get("MANAGEMENT_DB", "HuroBot_data/management/users.sqlite3"))
+OWNER_URL = os.environ.get("OWNER_URL", "").strip()
+SUPPORT_URL = os.environ.get("SUPPORT_URL", "").strip()
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
 
 if not BOT_TOKEN:
@@ -25,6 +26,7 @@ if not BOT_TOKEN:
 if not OWNER_ID_RAW.isdigit():
     raise SystemExit("Set OWNER_ID to your numeric Telegram user ID.")
 OWNER_ID = int(OWNER_ID_RAW)
+BOT_PHOTO_FILE_ID = None
 
 
 def db():
@@ -44,9 +46,7 @@ def db():
             value TEXT NOT NULL
         )
     """)
-    conn.execute(
-        "INSERT OR IGNORE INTO settings(key, value) VALUES('secure_mode', 'off')"
-    )
+    conn.execute("INSERT OR IGNORE INTO settings(key, value) VALUES('secure_mode', 'off')")
     conn.commit()
     return conn
 
@@ -66,8 +66,38 @@ def api(method, payload=None):
     return result["result"]
 
 
-def send(chat_id, text):
-    api("sendMessage", {"chat_id": chat_id, "text": text})
+def send(chat_id, text, reply_markup=None):
+    payload = {"chat_id": chat_id, "text": text}
+    if reply_markup:
+        payload["reply_markup"] = reply_markup
+    return api("sendMessage", payload)
+
+
+def send_photo_or_text(chat_id, caption, reply_markup):
+    if BOT_PHOTO_FILE_ID:
+        try:
+            return api("sendPhoto", {
+                "chat_id": chat_id,
+                "photo": BOT_PHOTO_FILE_ID,
+                "caption": caption,
+                "reply_markup": reply_markup,
+            })
+        except Exception as exc:
+            print(f"Bot profile photo send failed; using text fallback: {type(exc).__name__}")
+    return send(chat_id, caption, reply_markup)
+
+
+def discover_bot_photo():
+    """Use the bot's own current profile photo as the /start banner when available."""
+    try:
+        me = api("getMe")
+        photos = api("getUserProfilePhotos", {"user_id": me["id"], "limit": 1})
+        if photos.get("total_count") and photos.get("photos"):
+            # Telegram returns photo sizes from smallest to largest.
+            return photos["photos"][0][-1]["file_id"]
+    except Exception as exc:
+        print(f"Could not fetch bot profile photo: {type(exc).__name__}")
+    return None
 
 
 def is_owner(user_id):
@@ -79,9 +109,7 @@ def get_user(conn, user_id):
 
 
 def secure_mode(conn):
-    row = conn.execute(
-        "SELECT value FROM settings WHERE key='secure_mode'"
-    ).fetchone()
+    row = conn.execute("SELECT value FROM settings WHERE key='secure_mode'").fetchone()
     return row["value"] == "on"
 
 
@@ -94,43 +122,135 @@ def set_secure(conn, value):
     conn.commit()
 
 
-def handle(message):
-    chat = message.get("chat") or {}
-    sender = message.get("from") or {}
-    chat_id = chat.get("id")
-    user_id = sender.get("id")
-    text = (message.get("text") or "").strip()
-    if not chat_id or not user_id or not text.startswith("/"):
-        return
+def home_keyboard():
+    owner_button = {
+        "text": "💖 OWNER",
+        "style": "danger",
+        "url": OWNER_URL or f"tg://user?id={OWNER_ID}",
+    }
+    support_button = (
+        {"text": "💬 SUPPORT GROUP", "style": "danger", "url": SUPPORT_URL}
+        if SUPPORT_URL else
+        {"text": "💬 SUPPORT GROUP", "style": "danger", "callback_data": "support"}
+    )
+    return {
+        "inline_keyboard": [
+            [{"text": "🚀 LOGIN", "style": "primary", "callback_data": "login"}],
+            [{"text": "📖 How To Use", "style": "success", "callback_data": "howto"}],
+            [owner_button, support_button],
+        ]
+    }
 
-    command = text.split()[0].split("@")[0].lower()
-    args = text.split()[1:]
+
+def register_user(conn, user_id):
+    user = get_user(conn, user_id)
+    if user and user["state"] == "blocked":
+        return False, "Access blocked. Contact the bot owner."
+    if not user and secure_mode(conn):
+        return False, "Registration is currently locked by the owner."
+    conn.execute(
+        "INSERT OR IGNORE INTO users(user_id, state, created_at) VALUES(?, 'active', ?)",
+        (user_id, int(time.time())),
+    )
+    conn.commit()
+    return True, None
+
+
+def start_message(chat_id, user_id):
     conn = db()
     try:
-        user = get_user(conn, user_id)
-        owner = is_owner(user_id)
-
-        if command in ("/start", "/help"):
-            if owner:
-                conn.execute(
-                    "INSERT OR IGNORE INTO users(user_id, state, created_at) VALUES(?, 'active', ?)",
-                    (user_id, int(time.time())),
-                )
-                conn.commit()
-                send(chat_id, "HuroBot Management\nOwner access active.\n\n/status — access status\n/users — registered users\n/block ID — block a user\n/unblock ID — unblock a user\n/secure on|off — control new registrations\n/logout — remove your registration")
-                return
-            if user and user["state"] == "blocked":
-                send(chat_id, "Access blocked. Contact the bot owner.")
-                return
-            if not user and secure_mode(conn):
-                send(chat_id, "Registration is currently locked by the owner.")
-                return
+        if is_owner(user_id):
             conn.execute(
                 "INSERT OR IGNORE INTO users(user_id, state, created_at) VALUES(?, 'active', ?)",
                 (user_id, int(time.time())),
             )
             conn.commit()
-            send(chat_id, "Welcome to HuroBot Management. Your management-bot access is registered.\n\n/status — view your access status\n/logout — remove your registration\n/help — show help\n\nThis bot does not connect to Telegram user accounts or create user sessions.")
+        else:
+            ok, error = register_user(conn, user_id)
+            if not ok:
+                send(chat_id, error)
+                return
+
+        caption = (
+            "🔥 HUROBOT MANAGEMENT 🔥\n\n"
+            "⚡ Multi-Client Userbot Management Panel.\n"
+            "Manage your access and view the available management options.\n\n"
+            "Choose an option below to continue."
+        )
+        send_photo_or_text(chat_id, caption, home_keyboard())
+    finally:
+        conn.close()
+
+
+def handle_callback(query):
+    callback_id = query.get("id")
+    sender = query.get("from") or {}
+    user_id = sender.get("id")
+    message = query.get("message") or {}
+    chat_id = (message.get("chat") or {}).get("id")
+    data = query.get("data", "")
+
+    if callback_id:
+        try:
+            api("answerCallbackQuery", {"callback_query_id": callback_id})
+        except Exception:
+            pass
+    if not user_id or not chat_id:
+        return
+
+    conn = db()
+    try:
+        user = get_user(conn, user_id)
+        if data == "login":
+            if is_owner(user_id):
+                send(chat_id, "Owner access is active. This management bot does not create Telegram user-account sessions.")
+            elif user and user["state"] == "active":
+                send(chat_id, "✅ Your HuroBot management access is active.\n\nNote: this is management-bot access only; Telegram user-account login/session creation is not enabled.")
+            else:
+                ok, error = register_user(conn, user_id)
+                send(chat_id, "✅ Management access activated." if ok else error)
+        elif data == "howto":
+            send(
+                chat_id,
+                "📖 HOW TO USE\n\n"
+                "/start — open the main menu\n"
+                "/status — check management access\n"
+                "/logout — remove your management registration\n"
+                "/help — show this guide\n\n"
+                "The bot never asks for your phone number, OTP, 2FA password, or Telegram session."
+            )
+        elif data == "support":
+            send(chat_id, "Support group link is not configured yet. Ask the owner to set SUPPORT_URL.")
+    finally:
+        conn.close()
+
+
+def handle_message(message):
+    chat = message.get("chat") or {}
+    sender = message.get("from") or {}
+    chat_id = chat.get("id")
+    user_id = sender.get("id")
+    text = (message.get("text") or "").strip()
+    if not chat_id or not user_id:
+        return
+
+    if text.startswith("/"):
+        command = text.split()[0].split("@")[0].lower()
+        args = text.split()[1:]
+    else:
+        return
+
+    if command == "/start":
+        start_message(chat_id, user_id)
+        return
+
+    conn = db()
+    try:
+        user = get_user(conn, user_id)
+        owner = is_owner(user_id)
+
+        if command in ("/help",):
+            send(chat_id, "Use /start for the main menu.\n/status — access status\n/logout — remove your management registration.")
             return
 
         if command == "/status":
@@ -161,11 +281,8 @@ def handle(message):
             rows = conn.execute(
                 "SELECT user_id, state, created_at FROM users ORDER BY created_at DESC LIMIT 100"
             ).fetchall()
-            if not rows:
-                send(chat_id, "No registered users.")
-            else:
-                lines = [f"{r['user_id']} — {r['state']}" for r in rows]
-                send(chat_id, "Registered users (latest 100):\n" + "\n".join(lines))
+            lines = [f"{r['user_id']} — {r['state']}" for r in rows]
+            send(chat_id, "Registered users (latest 100):\n" + ("\n".join(lines) if lines else "No registered users."))
             return
 
         if command in ("/block", "/unblock"):
@@ -197,28 +314,31 @@ def handle(message):
                  ("New registrations are locked." if value == "on" else "New registrations are open."))
             return
 
-        send(chat_id, "Unknown command. Send /help.")
+        send(chat_id, "Unknown command. Send /start.")
     finally:
         conn.close()
 
 
 def main():
+    global BOT_PHOTO_FILE_ID
+    BOT_PHOTO_FILE_ID = discover_bot_photo()
     print("HuroBot Management Bot started (no user-account login/session handling).")
     offset = None
     while True:
         try:
-            payload = {"timeout": 25, "allowed_updates": ["message"]}
+            payload = {"timeout": 25, "allowed_updates": ["message", "callback_query"]}
             if offset is not None:
                 payload["offset"] = offset
             updates = api("getUpdates", payload)
             for update in updates:
                 offset = update["update_id"] + 1
-                message = update.get("message")
-                if message:
-                    try:
-                        handle(message)
-                    except Exception as exc:
-                        print(f"Update handler error: {type(exc).__name__}: {exc}")
+                try:
+                    if update.get("message"):
+                        handle_message(update["message"])
+                    elif update.get("callback_query"):
+                        handle_callback(update["callback_query"])
+                except Exception as exc:
+                    print(f"Update handler error: {type(exc).__name__}: {exc}")
         except (urllib.error.URLError, TimeoutError, RuntimeError) as exc:
             print(f"Polling error: {type(exc).__name__}: {exc}")
             time.sleep(3)
